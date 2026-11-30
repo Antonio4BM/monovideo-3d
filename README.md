@@ -109,15 +109,16 @@ docker compose up --build
 Open [http://localhost:8000](http://localhost:8000). The upload endpoint stores the
 video only at `s3://<S3_BUCKET>/<job_id>/video.mp4`, enqueues reconstruction after
 the upload succeeds, and returns its job ID. The worker downloads the video to
-`data/<job_id>/video.mp4` before frame extraction. Both sparse and dense
-reconstruction use this download step.
+`data/<job_id>/video.mp4` before frame extraction. New sparse and full dense
+reconstructions use this download step. Dense processing started with Make dense
+reuses local sparse results and does not download the video again.
 After publication succeeds, the worker removes the local `video.mp4`, the
 original `colmap/database.db`, ORB or AKAZE `.npz` files, and the entire local
 `artifacts/` directory. Frames and reconstructed models remain for the gallery
 and viewer. If reconstruction, preparation, or publication fails, the RQ job
 fails and all local files created so far are retained.
 
-After a successful sparse or dense pipeline, the worker saves a consistent
+After a successful new sparse or full dense pipeline, the worker saves a consistent
 SQLite backup at `data/<job_id>/artifacts/database.db` and a JSON summary at
 `data/<job_id>/artifacts/summary.json`. ORB and AKAZE jobs also save
 `data/<job_id>/artifacts/features.tar`, containing
@@ -178,8 +179,45 @@ The gallery lists every published DynamoDB job in a table with horizontal and
 vertical scrolling, including jobs whose local models are unavailable. All
 metadata is plain text. Sparse and Dense actions open
 available local GLBs in a large modal; close it with Close or Escape. When a
-sparse model exists but no fused model is present, Make dense displays a
-coming-soon message and does not enqueue a reconstruction.
+sparse model exists but no fused model is present, Make dense submits a dense job
+using the retained frames and sparse model. It requires valid feature algorithm
+metadata. The button shows Queueing… then Queued; refresh the page later to see
+View 3D when the fused model is available. Refreshing the gallery restores the
+disabled Queued button while dense processing is waiting or running in RQ.
+After a failed job, refreshing enables Make dense again. Request failures display
+an error and allow retry. This workflow preserves the original published sparse
+statistics, completion time, and S3 artifact references; it does not republish
+artifacts.
+
+`POST /dense_reconstruction` accepts JSON, for example:
+
+```json
+{
+  "job_id": "123e4567-e89b-12d3-a456-426614174000",
+  "feature_extractor_algorithm": "SIFT",
+  "from_sparse": true
+}
+```
+
+The algorithm must be `SIFT`, `ORB`, or `AKAZE`. With `from_sparse: true`, the API
+and worker validate the retained `DATA_DIR/<job_id>/frames`, COLMAP image links,
+and selected sparse model. The worker runs only dense processing and requires a
+nonempty `colmap/fused.glb` before reporting success. No local video, database,
+or feature archives are needed. With `from_sparse: false`, supply a positive
+`strides` integer to run the original sparse-then-dense pipeline from the S3
+video, including artifact publication and cleanup.
+
+A successful request returns HTTP 202 with `message`, the reconstruction's
+`job_id`, and a separate RQ `queue_job_id`. Repeated requests for the same
+reconstruction and mode return the existing queued or running RQ job. The
+duplicate check and enqueue share a Redis lock to serialize concurrent requests.
+Invalid fields return 422, an unknown local sparse job returns 404,
+incomplete sparse inputs return 409, and Redis
+queue failures return 503. Dense jobs retain the 3300-second timeout. There is
+no automatic completion polling; refresh the gallery to check for the model.
+The catalog includes `dense_status: "queued"` for waiting or running dense jobs,
+and `null` otherwise. If Redis cannot supply queue status, the catalog returns
+503 so the gallery can display the error.
 
 ### Local API
 
@@ -201,6 +239,8 @@ rq worker monovideo-3d --url redis://localhost:6379/0
 
 ### Reconstruction API
 
+- `POST /dense_reconstruction` — enqueue dense processing using retained sparse
+  results, or run the full pipeline when `from_sparse` is false
 - `GET /reconstructions` — scrollable metadata table and modal 3D viewer
 - `GET /api/reconstructions` — JSON catalog with all published `jobs`, plus
   the existing local `reconstructions` and `fused` lists (`job_id`, `glb_url`,
