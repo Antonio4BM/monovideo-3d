@@ -11,6 +11,7 @@ from typing import Optional
 from rq import Queue
 from rq.job import Job
 
+from app.pipeline.tools import validate_sparse_inputs
 from app.queue.artifacts import cleanup_published_artifacts, prepare_artifacts
 from app.queue.connection import get_queue
 from app.queue.publish import publish_artifacts
@@ -23,6 +24,8 @@ RECONSTRUCTION_SPARSE = "sparse"
 RECONSTRUCTION_DENSE = "dense"
 VALID_FEATURE_ALGORITHMS = frozenset({"SIFT", "ORB", "AKAZE"})
 VALID_RECONSTRUCTIONS = frozenset({RECONSTRUCTION_SPARSE, RECONSTRUCTION_DENSE})
+
+
 def build_sparse_paths(job_id: str) -> tuple[str, str]:
     """Build relative video and frames paths for a job UUID.
 
@@ -91,7 +94,7 @@ def run_sparse_reconstruction(
     }
 
 
-def process_dense_job(
+def process_sparse_job(
     job_id: str,
     strides: int,
     feature_extractor_algorithm: str = "SIFT",
@@ -132,34 +135,53 @@ def process_dense_job(
 
 def run_dense_reconstruction(
     job_id: str,
-    strides: int,
+    strides: int | None,
     feature_extractor_algorithm: str = "SIFT",
+    from_sparse: bool = False,
 ) -> dict[str, str]:
-    """Run sparse then dense reconstruction and retain files on failure.
+    """Run dense reconstruction, optionally reusing retained sparse inputs.
 
     Args:
         job_id (str): UUID of the upload directory under ``data/``.
-        strides (int): Frame skip interval when extracting frames.
-        feature_extractor_algorithm (str): SIFT, ORB, or AKAZE; defaults to SIFT.
+        strides (int | None): Frame interval; unused for sparse reuse.
+        feature_extractor_algorithm (str): SIFT, ORB, or AKAZE; default SIFT.
+        from_sparse (bool): Reuse a completed local sparse reconstruction.
 
     Returns:
         dict[str, str]: Job id, original video path, retained output paths,
         and reconstruction mode.
 
     Raises:
-        ValueError: If the feature algorithm is unsupported.
+        ValueError: If the algorithm, strides, or sparse inputs are invalid.
         botocore.exceptions.ClientError: If the S3 download fails.
-        FileNotFoundError: If the video file does not exist.
+        FileNotFoundError: If the video, local job, or dense output is missing.
         subprocess.CalledProcessError: If a reconstruction CLI exits non-zero.
         OSError: If the local video cannot be written or removed.
     """
-    video_path, _ = build_sparse_paths(job_id)
+    if feature_extractor_algorithm not in VALID_FEATURE_ALGORITHMS:
+        raise ValueError(
+            f"Unsupported feature algorithm: {feature_extractor_algorithm}"
+        )
+    if not from_sparse and (strides is None or strides <= 0):
+        raise ValueError(
+            "Positive strides are required for full reconstruction"
+        )
+
+    video_path, output_path = build_sparse_paths(job_id)
     started = time.monotonic()
-    sparse_result = run_sparse_reconstruction(
-        job_id, strides,
-        feature_extractor_algorithm=feature_extractor_algorithm,
-    )
-    output_path = sparse_result["output_path"]
+    if from_sparse:
+        validate_sparse_inputs(get_settings().data_directory, job_id)
+        sparse_result = {
+            "job_id": job_id,
+            "video_path": video_path,
+            "output_path": output_path,
+        }
+    else:
+        sparse_result = run_sparse_reconstruction(
+            job_id, strides,
+            feature_extractor_algorithm=feature_extractor_algorithm,
+        )
+        output_path = sparse_result["output_path"]
 
     subprocess.run(
         [
@@ -172,6 +194,14 @@ def run_dense_reconstruction(
         ],
         check=True,
     )
+    if from_sparse:
+        fused_path = Path(output_path).parent / "colmap" / "fused.glb"
+        if not fused_path.is_file() or fused_path.stat().st_size == 0:
+            raise FileNotFoundError(
+                f"Dense reconstruction output not found: {fused_path}"
+            )
+        return {**sparse_result, "reconstruction": RECONSTRUCTION_DENSE}
+
     duration = time.monotonic() - started
     completed_at = datetime.now(timezone.utc).isoformat()
     summary_path = prepare_artifacts(
@@ -186,45 +216,109 @@ def run_dense_reconstruction(
     }
 
 
+def get_active_reconstruction_jobs(queue: Optional[Queue] = None) -> list[Job]:
+    """Read queued and running reconstruction jobs without registry cleanup.
+
+    Args:
+        queue (Queue | None): Queue to inspect; created if omitted.
+
+    Returns:
+        list[Job]: Active sparse and dense jobs, with each RQ ID listed once.
+    """
+    target_queue = queue or get_queue()
+    # Follow the worker's queue-to-intermediate-to-started transition so a
+    # job being picked up is still considered active.
+    queued_ids = target_queue.get_job_ids()
+    intermediate_ids = target_queue.intermediate_queue.get_job_ids()
+    running_ids = target_queue.started_job_registry.get_job_ids(cleanup=False)
+    job_ids = dict.fromkeys([*queued_ids, *intermediate_ids, *running_ids])
+    worker_names = {
+        f"{__name__}.process_sparse_job",
+        f"{__name__}.run_dense_reconstruction",
+    }
+    jobs = []
+    for queue_job_id in job_ids:
+        job = target_queue.fetch_job(queue_job_id)
+        if (
+            job is not None
+            and job.func_name in worker_names
+            and job.args
+            and job.get_status(refresh=False) in {"queued", "started"}
+        ):
+            jobs.append(job)
+    return jobs
+
+
 def enqueue_reconstruction(
     job_id: str,
-    strides: int,
+    strides: int | None,
     reconstruction: str,
     feature_extractor_algorithm: str,
     queue: Optional[Queue] = None,
+    *,
+    from_sparse: bool = False,
 ) -> Job:
     """Enqueue a sparse or dense reconstruction job for an upload UUID.
 
     Args:
         job_id (str): UUID of the upload directory under ``data/``.
-        strides (int): Frame skip interval when extracting frames.
-        feature_extractor_algorithm (str): SIFT, ORB, or AKAZE; defaults to SIFT.
+        strides (int | None): Frame interval; unused for sparse reuse.
+        feature_extractor_algorithm (str): SIFT, ORB, or AKAZE; default SIFT.
         reconstruction (str): Either ``sparse`` or ``dense``.
         queue (Queue | None): Optional RQ queue; created if omitted.
+        from_sparse (bool): Reuse sparse inputs for a dense job only.
 
     Returns:
-        Job: The enqueued RQ job instance with a 55-minute ``job_timeout``.
+        Job: Existing queued/running job for this reconstruction and mode, or
+            a new RQ job with a 55-minute ``job_timeout``.
 
     Raises:
-        ValueError: If the reconstruction mode or feature algorithm is unsupported.
+        ValueError: If the mode, algorithm, strides, or reuse flag is invalid.
     """
 
     if reconstruction not in VALID_RECONSTRUCTIONS:
         raise ValueError(f"Unsupported reconstruction: {reconstruction}")
 
     if feature_extractor_algorithm not in VALID_FEATURE_ALGORITHMS:
-        raise ValueError(f"Unsupported feature algorithm: {feature_extractor_algorithm}")
+        raise ValueError(
+            f"Unsupported feature algorithm: {feature_extractor_algorithm}"
+        )
+
+    if from_sparse and reconstruction != RECONSTRUCTION_DENSE:
+        raise ValueError(
+            "from_sparse is only supported for dense reconstruction"
+        )
+    if not from_sparse and (strides is None or strides <= 0):
+        raise ValueError(
+            "Positive strides are required for full reconstruction"
+        )
 
     target_queue = queue or get_queue()
     worker = (
         run_dense_reconstruction
         if reconstruction == RECONSTRUCTION_DENSE
-        else process_dense_job
+        else process_sparse_job
     )
-    return target_queue.enqueue(
-        worker,
-        job_id,
-        strides,
-        feature_extractor_algorithm=feature_extractor_algorithm,
-        job_timeout=get_settings().job_timeout,
+    worker_kwargs = (
+        {"from_sparse": from_sparse}
+        if reconstruction == RECONSTRUCTION_DENSE else {}
     )
+    worker_name = f"{worker.__module__}.{worker.__name__}"
+    lock_name = f"{target_queue.name}:enqueue:{reconstruction}:{job_id}"
+    with target_queue.connection.lock(
+        lock_name, timeout=30, blocking_timeout=5,
+    ):
+        for existing_job in get_active_reconstruction_jobs(target_queue):
+            if (
+                existing_job.args[0] == job_id
+                and existing_job.func_name == worker_name
+            ):
+                return existing_job
+        return target_queue.enqueue(
+            worker,
+            job_id,
+            strides,
+            feature_extractor_algorithm=feature_extractor_algorithm,
+            job_timeout=get_settings().job_timeout,
+            **worker_kwargs,
+        )

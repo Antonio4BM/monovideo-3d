@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from botocore.exceptions import ClientError
 from fastapi.testclient import TestClient
+from redis.exceptions import ConnectionError
 
 from app.main import app
 from app.reconstruction_helpers import FUSED_GLB
@@ -16,6 +17,44 @@ client = TestClient(app)
 
 FINISHED_JOB = "11111111-1111-1111-1111-111111111111"
 OLDER_JOB = "22222222-2222-2222-2222-222222222222"
+pytestmark = pytest.mark.usefixtures("catalog_active_jobs")
+
+
+def test_api_restores_dense_queue_status(
+    tmp_path, catalog_active_jobs,
+):
+    """Return the active dense state on each refreshed catalog request."""
+    catalog_active_jobs.return_value = [MagicMock(
+        args=(FINISHED_JOB, None),
+        func_name="app.queue.jobs.run_dense_reconstruction",
+    )]
+    with (
+        patch("app.main.DATA_DIR", tmp_path),
+        patch("app.reconstruction_catalog.read_published_jobs", return_value=[
+            {"job_id": FINISHED_JOB}, {"job_id": OLDER_JOB},
+        ]),
+    ):
+        for _ in range(2):
+            response = client.get("/api/reconstructions")
+            assert response.status_code == 200
+            jobs = response.json()["jobs"]
+            assert jobs[0]["dense_status"] == "queued"
+            assert jobs[1]["dense_status"] is None
+        catalog_active_jobs.return_value = []
+        response = client.get("/api/reconstructions")
+    assert response.json()["jobs"][0]["dense_status"] is None
+
+
+def test_api_reports_queue_unavailable(tmp_path, catalog_active_jobs):
+    """Surface Redis failures through the catalog endpoint."""
+    catalog_active_jobs.side_effect = ConnectionError("offline")
+    with (
+        patch("app.main.DATA_DIR", tmp_path),
+        patch("app.reconstruction_catalog.read_published_jobs", return_value=[]),
+    ):
+        response = client.get("/api/reconstructions")
+    assert response.status_code == 503
+    assert "queue status" in response.json()["detail"]
 
 
 def _write_glb(

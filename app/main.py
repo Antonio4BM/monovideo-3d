@@ -1,17 +1,19 @@
 import logging
-import uuid
 import time
+import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
 import uvicorn
-from fastapi import FastAPI, Form, UploadFile
+from fastapi import FastAPI, Form, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from redis.exceptions import RedisError
 
+from app.pipeline.tools import validate_sparse_inputs
 from app.queue.jobs import enqueue_reconstruction
 from app.reconstruction_catalog import get_reconstruction_catalog
 from app.reconstruction_helpers import (
@@ -20,6 +22,7 @@ from app.reconstruction_helpers import (
     serve_colmap_glb,
 )
 from app.s3 import close_s3_client, put_object
+from app.schemas import DenseReconstructionRequest
 from app.settings import get_settings
 
 logger = logging.getLogger(__name__)
@@ -45,6 +48,53 @@ app = FastAPI(title="MonoVideo3D-API", lifespan=lifespan)
 
 DATA_DIR = get_settings().data_directory
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
+
+@app.post("/dense_reconstruction", status_code=202)
+async def dense_reconstruction(
+    request: DenseReconstructionRequest,
+) -> dict[str, str]:
+    """Validate inputs and queue dense processing without waiting for COLMAP.
+
+    Args:
+        request (DenseReconstructionRequest): Job ID and pipeline options.
+
+    Returns:
+        dict[str, str]: Confirmation, reconstruction ID, and RQ job ID.
+
+    Raises:
+        HTTPException: 404 for an unknown local job, 409 for incomplete sparse
+            inputs, or 503 when Redis cannot enqueue the reconstruction.
+    """
+    job_id = str(request.job_id)
+    if request.from_sparse:
+        try:
+            await run_in_threadpool(validate_sparse_inputs, DATA_DIR, job_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    try:
+        job = await run_in_threadpool(
+            enqueue_reconstruction,
+            job_id,
+            request.strides,
+            "dense",
+            request.feature_extractor_algorithm,
+            from_sparse=request.from_sparse,
+        )
+    except RedisError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Unable to queue dense reconstruction. Please try again later."
+            ),
+        ) from exc
+    return {
+        "message": "Dense reconstruction queued",
+        "job_id": job_id,
+        "queue_job_id": job.id,
+    }
 
 
 @app.post("/video-upload")
@@ -106,7 +156,7 @@ async def reconstructions():
         ``reconstructions`` and ``fused`` model lists.
 
     Raises:
-        HTTPException: 503 when DynamoDB configuration or access fails.
+        HTTPException: 503 when metadata or Redis queue status is unavailable.
     """
     return await run_in_threadpool(get_reconstruction_catalog, DATA_DIR)
 

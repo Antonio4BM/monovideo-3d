@@ -7,8 +7,10 @@ from pathlib import Path
 
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import HTTPException
+from redis.exceptions import RedisError
 
 from app.aws import get_aws_session
+from app.queue.jobs import get_active_reconstruction_jobs
 from app.reconstruction_helpers import (
     FUSED_GLB,
     list_finished_reconstructions,
@@ -93,15 +95,29 @@ def _completion_timestamp(job: dict) -> float:
 
 
 def get_reconstruction_catalog(data_dir: Path) -> dict[str, list[dict]]:
-    """Join published job metadata with the available local GLB models.
+    """Join published metadata with local GLBs and active dense queue status.
 
     Args:
         data_dir (Path): Root directory containing local job folders.
 
     Returns:
         dict[str, list[dict]]: Published jobs and legacy local GLB lists.
+
+    Raises:
+        HTTPException: 503 if metadata or active queue status is unavailable.
     """
     published_jobs = read_published_jobs()
+    try:
+        active_dense_ids = {
+            queued_job.args[0]
+            for queued_job in get_active_reconstruction_jobs()
+            if queued_job.func_name == "app.queue.jobs.run_dense_reconstruction"
+        }
+    except RedisError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to load reconstruction queue status. Try again later.",
+        ) from exc
     reconstructions = list_finished_reconstructions(data_dir)
     fused = list_finished_reconstructions(
         data_dir, filename=FUSED_GLB, url_name="fused",
@@ -123,6 +139,7 @@ def get_reconstruction_catalog(data_dir: Path) -> dict[str, list[dict]]:
         job.update(
             sparse_glb_url=sparse_urls.get(job_id),
             dense_glb_url=dense_urls.get(job_id),
+            dense_status="queued" if job_id in active_dense_ids else None,
         )
         jobs.append(job)
     jobs.sort(key=_completion_timestamp, reverse=True)

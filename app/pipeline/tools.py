@@ -2,6 +2,7 @@
 
 import logging
 import struct
+import uuid
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -84,3 +85,39 @@ def inspector(sparse_path) -> int | None:
         f"({best_score[0]} images, {best_score[1]} points)",
     )
     return best_index
+
+
+def validate_sparse_inputs(data_dir: Path, job_id: str) -> None:
+    """Require retained frames and the model selected for dense processing.
+
+    Args:
+        data_dir (Path): Root directory containing reconstruction jobs.
+        job_id (str): Upload directory UUID.
+
+    Raises:
+        FileNotFoundError: If the local job directory is missing.
+        ValueError: If the UUID or retained sparse inputs are invalid.
+        OSError: If the retained inputs cannot be inspected.
+    """
+    job_root = data_dir / str(uuid.UUID(job_id))
+    if not job_root.is_dir():
+        raise FileNotFoundError("Local reconstruction job not found")
+
+    frames = list((job_root / "frames").glob("*.jpg"))
+    images = list((job_root / "colmap" / "images").glob("*.jpg"))
+    if not frames or not all(frame.is_file() for frame in frames):
+        raise ValueError("Sparse reconstruction frames are missing")
+    if not images or not all(image.is_file() for image in images):
+        raise ValueError(
+            "Sparse reconstruction image links are missing or broken"
+        )
+
+    sparse_root = job_root / "colmap" / "sparse"
+    model_index = inspector(sparse_root)
+    if model_index is None:
+        raise ValueError("No usable sparse reconstruction model is available")
+    model = sparse_root / str(model_index)
+    for filename in ("cameras.bin", "images.bin", "points3D.bin"):
+        path = model / filename
+        if not path.is_file() or path.stat().st_size == 0:
+            raise ValueError(f"Selected sparse model is missing {filename}")

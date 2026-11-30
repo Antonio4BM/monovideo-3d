@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, call
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError
 from fastapi import HTTPException
+from redis.exceptions import ConnectionError
 
 from app.reconstruction_catalog import (
     METADATA_FIELDS,
@@ -15,6 +16,7 @@ from app.reconstruction_catalog import (
 from app.settings import Settings
 
 JOB_ID = "11111111-1111-1111-1111-111111111111"
+pytestmark = pytest.mark.usefixtures("catalog_active_jobs")
 
 
 @pytest.fixture
@@ -121,12 +123,46 @@ def test_model_urls_only_exist_for_available_files(
         f"/api/reconstructions/{JOB_ID}/fused" if dense else None
     )
     assert set(job) == set(METADATA_FIELDS) | {
-        "sparse_glb_url", "dense_glb_url",
+        "sparse_glb_url", "dense_glb_url", "dense_status",
     }
     assert "reconstruction" not in job
     assert "database_snapshot" not in job
     assert "summary_path" not in job
     assert "feature_archive" not in job
+
+
+@pytest.mark.parametrize("worker,expected", [
+    ("run_dense_reconstruction", "queued"),
+    ("process_sparse_job", None),
+])
+def test_catalog_reports_active_dense_jobs(
+    tmp_path, monkeypatch, catalog_active_jobs, worker, expected,
+):
+    """Expose pending dense work without changing published metadata."""
+    monkeypatch.setattr(
+        "app.reconstruction_catalog.read_published_jobs",
+        lambda: [{"job_id": JOB_ID, "image_count": 42}],
+    )
+    catalog_active_jobs.return_value = [MagicMock(
+        args=(JOB_ID, None), func_name=f"app.queue.jobs.{worker}",
+    )]
+    job, = get_reconstruction_catalog(tmp_path)["jobs"]
+    assert job["dense_status"] == expected
+    assert job["image_count"] == 42
+
+
+def test_catalog_queue_failure_returns_unavailable(
+    tmp_path, monkeypatch, catalog_active_jobs,
+):
+    """Avoid advertising generation as available when Redis is unreachable."""
+    monkeypatch.setattr(
+        "app.reconstruction_catalog.read_published_jobs", lambda: [],
+    )
+    catalog_active_jobs.side_effect = ConnectionError("offline")
+    with pytest.raises(HTTPException) as raised:
+        get_reconstruction_catalog(tmp_path)
+    assert raised.value.status_code == 503
+    assert "queue status" in raised.value.detail
 
 
 def test_metadata_is_json_ready_and_sorted_by_actual_completion(
