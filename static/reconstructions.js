@@ -2,6 +2,7 @@ import {
   createModelDialog,
   fetchReconstructionCatalog,
   renderReconstructionTable,
+  requestDenseReconstruction,
 } from "./gallery.js";
 
 /**
@@ -28,7 +29,20 @@ export async function initReconstructions(root = document, fetchImpl = fetch) {
         noticeEl.textContent = "";
         modal.open(job, type, button);
       },
-      (message) => { noticeEl.textContent = message; },
+      async (job, button) => {
+        button.disabled = true;
+        button.textContent = "Queueing…";
+        noticeEl.textContent = "";
+        try {
+          await requestDenseReconstruction(job, fetchImpl);
+          button.textContent = "Queued";
+          noticeEl.textContent = `Dense reconstruction queued for ${job.job_id}. Refresh the page later to view the finished model.`;
+        } catch (err) {
+          button.disabled = false;
+          button.textContent = "Make dense";
+          noticeEl.textContent = err instanceof Error ? err.message : "Unable to queue dense reconstruction.";
+        }
+      },
     );
     statusEl.textContent = jobs.length
       ? `${jobs.length} published job${jobs.length === 1 ? "" : "s"}`

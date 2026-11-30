@@ -18,6 +18,7 @@ import { frameViewerOnCloud } from "./glb-framing.js";
  * @property {number|null} median_triangulation_angle_degrees Median angle.
  * @property {string|null} sparse_glb_url Available reconstructed GLB URL.
  * @property {string|null} dense_glb_url Available fused GLB URL.
+ * @property {string|null} dense_status Queued while dense work is waiting or running.
  */
 
 /** Metadata columns in summary order; model actions follow these columns. */
@@ -34,10 +35,43 @@ export const METADATA_COLUMNS = [
   ["median_triangulation_angle_degrees", "Median triangulation angle (degrees)"],
 ];
 
-export const DENSE_COMING_SOON =
-  "Dense reconstruction from sparse is not implemented yet.";
-
 export const CATALOG_TIMEOUT_MS = 10000;
+
+/**
+ * Queues dense reconstruction using a published job's retained sparse files.
+ *
+ * @param {ReconstructionJob} job Published sparse job.
+ * @param {typeof fetch} [fetchImpl] Fetch implementation for requests.
+ * @returns {Promise<{message: string, job_id: string, queue_job_id: string}>}
+ */
+export async function requestDenseReconstruction(job, fetchImpl = fetch) {
+  const response = await fetchImpl("/dense_reconstruction", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      job_id: job.job_id,
+      feature_extractor_algorithm: job.feature_extractor_algorithm,
+      from_sparse: true,
+    }),
+  });
+  if (!response.ok) {
+    const message = await response.text();
+    let detail;
+    try {
+      detail = JSON.parse(message).detail;
+    } catch {
+      // Plain-text proxy errors can also describe the failure.
+    }
+    if (Array.isArray(detail)) {
+      detail = detail.map((error) => error.msg).join("; ");
+    }
+    throw new Error(
+      typeof detail === "string" && detail
+        ? detail : message || "Unable to queue dense reconstruction.",
+    );
+  }
+  return response.json();
+}
 
 /**
  * Fetches the catalog, allowing 15 seconds for the full response body.
@@ -215,10 +249,11 @@ export function formatMetadataValue(field, value) {
  * @param {ReconstructionJob[]} jobs All published jobs.
  * @param {(job: ReconstructionJob, type: string, button: HTMLButtonElement) => void} onView
  *   Opens an available sparse or dense model.
- * @param {(message: string) => void} onNotice Displays the dense placeholder.
+ * @param {(job: ReconstructionJob, button: HTMLButtonElement) => void} onDense
+ *   Requests dense processing for a completed sparse model.
  * @returns {void}
  */
-export function renderReconstructionTable(tableEl, jobs, onView, onNotice) {
+export function renderReconstructionTable(tableEl, jobs, onView, onDense) {
   const head = document.createElement("thead");
   const header = head.insertRow();
   const labels = [...METADATA_COLUMNS.map(([, title]) => title), "Sparse", "Dense"];
@@ -241,15 +276,21 @@ export function renderReconstructionTable(tableEl, jobs, onView, onNotice) {
     for (const type of ["sparse", "dense"]) {
       const url = type === "sparse" ? job.sparse_glb_url : job.dense_glb_url;
       const canGenerateLater = type === "dense" && !url && Boolean(job.sparse_glb_url);
+      const queued = type === "dense" && job.dense_status === "queued";
+      const validAlgorithm = ["SIFT", "ORB", "AKAZE"].includes(job.feature_extractor_algorithm);
       const button = document.createElement("button");
       button.type = "button";
-      button.textContent = canGenerateLater ? "Make dense" : "View 3D";
-      button.disabled = !url && !canGenerateLater;
+      button.textContent = queued ? "Queued" : canGenerateLater ? "Make dense" : "View 3D";
+      button.disabled = queued || (!url && (!canGenerateLater || !validAlgorithm));
       const action = canGenerateLater ? "Make" : "View";
       button.setAttribute("aria-label", `${action} ${type} reconstruction for ${job.job_id}`);
-      button.title = button.disabled ? `No ${type} model is available.` : "";
+      button.title = queued
+        ? "Dense reconstruction is queued or running. Refresh later to view the model."
+        : canGenerateLater && !validAlgorithm
+        ? "A supported feature algorithm is required to make a dense model."
+        : button.disabled ? `No ${type} model is available.` : "";
       button.addEventListener("click", () => {
-        if (canGenerateLater) onNotice(DENSE_COMING_SOON);
+        if (canGenerateLater) onDense(job, button);
         else onView(job, type, button);
       });
       row.insertCell().append(button);
