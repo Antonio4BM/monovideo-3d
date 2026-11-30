@@ -3,7 +3,7 @@ import PAGE from "../reconstructions.html?raw";
 import {
   CATALOG_TIMEOUT_MS,
   createModelDialog,
-  DENSE_COMING_SOON,
+  requestDenseReconstruction,
   fetchReconstructionCatalog,
   formatMetadataValue,
   METADATA_COLUMNS,
@@ -188,7 +188,7 @@ describe("reconstruction table", () => {
     if (dense) expect(onView).toHaveBeenCalledWith(job, "dense", denseButton);
     if (sparse && !dense) {
       expect(denseButton.textContent).toBe("Make dense");
-      expect(onNotice).toHaveBeenCalledWith(DENSE_COMING_SOON);
+      expect(onNotice).toHaveBeenCalledWith(job, denseButton);
     } else expect(onNotice).not.toHaveBeenCalled();
     expect(onView).toHaveBeenCalledTimes(Number(Boolean(sparse)) + Number(Boolean(dense)));
   });
@@ -269,11 +269,16 @@ describe("reconstruction page", () => {
     expect(document.querySelector("#table-region").getAttribute("aria-busy")).toBe("false");
   });
 
-  it("shows loading, renders published jobs, and wires the placeholder and viewer actions", async () => {
+  it("queues dense processing once and keeps the sparse viewer available", async () => {
     const dialog = preparePage();
     let resolveCatalog;
+    let resolveDense;
     const response = new Promise((resolve) => { resolveCatalog = resolve; });
-    const pending = initReconstructions(document, () => response);
+    const denseResponse = new Promise((resolve) => { resolveDense = resolve; });
+    const fetchImpl = vi.fn()
+      .mockReturnValueOnce(response)
+      .mockReturnValueOnce(denseResponse);
+    const pending = initReconstructions(document, fetchImpl);
     expect(document.querySelector("#catalog-status").textContent).toContain("Loading");
     expect(document.querySelector("#table-region").getAttribute("aria-busy")).toBe("true");
     resolveCatalog({ ok: true, json: async () => ({ jobs: [JOB] }) });
@@ -282,11 +287,102 @@ describe("reconstruction page", () => {
     expect(document.querySelector("#table-region").getAttribute("aria-busy")).toBe("false");
     const [sparse, dense] = document.querySelectorAll("tbody button");
     dense.click();
-    expect(document.querySelector("#catalog-notice").textContent).toBe(DENSE_COMING_SOON);
+    expect(dense.disabled).toBe(true);
+    expect(dense.textContent).toBe("Queueing…");
+    dense.click();
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(fetchImpl).toHaveBeenLastCalledWith("/dense_reconstruction", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        job_id: JOB.job_id,
+        feature_extractor_algorithm: "SIFT",
+        from_sparse: true,
+      }),
+    });
+    resolveDense({ ok: true, json: async () => ({ queue_job_id: "rq-id" }) });
+    await vi.waitFor(() => expect(dense.textContent).toBe("Queued"));
+    expect(dense.disabled).toBe(true);
+    expect(document.querySelector("#catalog-notice").textContent).toContain("Refresh the page");
     expect(dialog.open).toBe(false);
     sparse.click();
     expect(dialog.open).toBe(true);
     expect(document.querySelector("#catalog-notice").textContent).toBe("");
+  });
+
+  it("restores the button on failure and allows retry", async () => {
+    preparePage();
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ jobs: [JOB] }) })
+      .mockResolvedValueOnce({ ok: false, text: async () => '{"detail":"Queue unavailable"}' })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ queue_job_id: "rq-id" }) });
+    await initReconstructions(document, fetchImpl);
+    const dense = document.querySelectorAll("tbody button")[1];
+    dense.click();
+    await vi.waitFor(() => expect(dense.disabled).toBe(false));
+    expect(dense.textContent).toBe("Make dense");
+    expect(document.querySelector("#catalog-notice").textContent).toBe("Queue unavailable");
+    dense.click();
+    await vi.waitFor(() => expect(dense.textContent).toBe("Queued"));
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+  });
+
+  it("shows a fallback message for a dense request rejected without an Error", async () => {
+    preparePage();
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ jobs: [JOB] }) })
+      .mockRejectedValueOnce(null);
+    await initReconstructions(document, fetchImpl);
+    const dense = document.querySelectorAll("tbody button")[1];
+    dense.click();
+    await vi.waitFor(() => expect(dense.disabled).toBe(false));
+    expect(dense.textContent).toBe("Make dense");
+    expect(document.querySelector("#catalog-notice").textContent)
+      .toBe("Unable to queue dense reconstruction.");
+  });
+
+  it("opens a dense model after refreshing the catalog", async () => {
+    const dialog = preparePage();
+    const fetchImpl = vi.fn(async () => ({
+      ok: true, json: async () => ({ jobs: [{ ...JOB, dense_glb_url: "/dense.glb" }] }),
+    }));
+    await initReconstructions(document, fetchImpl);
+    const dense = document.querySelectorAll("tbody button")[1];
+    expect(dense.textContent).toBe("View 3D");
+    dense.click();
+    expect(dialog.querySelector("model-viewer").getAttribute("src")).toBe("/dense.glb");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps dense processing queued after refreshing and allows retry when inactive", async () => {
+    preparePage();
+    const fetchImpl = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ jobs: [{ ...JOB, dense_status: "queued" }] }),
+    });
+    await initReconstructions(document, fetchImpl);
+
+    // Recreate the page as a browser refresh would do.
+    const dialog = preparePage();
+    await initReconstructions(document, fetchImpl);
+    const [sparse, dense] = document.querySelectorAll("tbody button");
+    expect(dense.textContent).toBe("Queued");
+    expect(dense.disabled).toBe(true);
+    expect(dense.title).toContain("queued or running");
+    dense.click();
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    sparse.click();
+    expect(dialog.open).toBe(true);
+    expect(sparse.disabled).toBe(false);
+
+    preparePage();
+    fetchImpl.mockResolvedValueOnce({
+      ok: true, json: async () => ({ jobs: [{ ...JOB, dense_status: null }] }),
+    });
+    await initReconstructions(document, fetchImpl);
+    const retry = document.querySelectorAll("tbody button")[1];
+    expect(retry.textContent).toBe("Make dense");
+    expect(retry.disabled).toBe(false);
   });
 
   it.each([0, 2])("handles a catalog with %s jobs", async (count) => {
@@ -307,5 +403,59 @@ describe("reconstruction page", () => {
     expect(document.querySelector("#catalog-status").textContent).toBe("DynamoDB is unavailable.");
     expect(document.querySelector("#catalog-status").dataset.state).toBe("error");
     expect(document.querySelector("#table-region").getAttribute("aria-busy")).toBe("false");
+  });
+});
+
+describe("dense request errors", () => {
+  it.each([
+    ['{"detail":"Sparse inputs missing"}', "Sparse inputs missing"],
+    ['{"detail":[{"msg":"Invalid UUID"}]}', "Invalid UUID"],
+    ["Proxy unavailable", "Proxy unavailable"],
+    ["", "Unable to queue dense reconstruction."],
+  ])("reports response %s", async (body, message) => {
+    await expect(requestDenseReconstruction(JOB, async () => ({
+      ok: false, text: async () => body,
+    }))).rejects.toThrow(message);
+  });
+
+  it("propagates network failures", async () => {
+    await expect(requestDenseReconstruction(JOB, async () => {
+      throw new Error("Network unavailable");
+    })).rejects.toThrow("Network unavailable");
+  });
+});
+
+describe("dense algorithm availability", () => {
+  it.each([null, "", "SURF"])("disables generation for %s", (algorithm) => {
+    const table = document.createElement("table");
+    const onDense = vi.fn();
+    renderReconstructionTable(table, [{ ...JOB, feature_extractor_algorithm: algorithm }], vi.fn(), onDense);
+    const dense = table.querySelectorAll("button")[1];
+    expect(dense.textContent).toBe("Make dense");
+    expect(dense.disabled).toBe(true);
+    expect(dense.title).toContain("supported feature algorithm");
+    dense.click();
+    expect(onDense).not.toHaveBeenCalled();
+  });
+});
+
+describe("active dense model actions", () => {
+  it.each([
+    { sparse_glb_url: null, dense_glb_url: null },
+    { sparse_glb_url: JOB.sparse_glb_url, dense_glb_url: "/old-dense.glb" },
+    { feature_extractor_algorithm: null },
+  ])("blocks dense actions while queued with %j", (fields) => {
+    const table = document.createElement("table");
+    const onView = vi.fn();
+    const onDense = vi.fn();
+    renderReconstructionTable(
+      table, [{ ...JOB, ...fields, dense_status: "queued" }], onView, onDense,
+    );
+    const dense = table.querySelectorAll("button")[1];
+    expect(dense.textContent).toBe("Queued");
+    expect(dense.disabled).toBe(true);
+    dense.click();
+    expect(onView).not.toHaveBeenCalled();
+    expect(onDense).not.toHaveBeenCalled();
   });
 });
