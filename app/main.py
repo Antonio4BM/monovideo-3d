@@ -1,5 +1,4 @@
 import logging
-import time
 import uuid
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -21,7 +20,7 @@ from app.reconstruction_helpers import (
     RECONSTRUCTED_GLB,
     serve_colmap_glb,
 )
-from app.s3 import close_s3_client, put_object
+from app.s3 import close_s3_client
 from app.schemas import DenseReconstructionRequest
 from app.settings import get_settings
 
@@ -100,11 +99,11 @@ async def dense_reconstruction(
 @app.post("/video-upload")
 async def video_upload(
     file: UploadFile,
-    strides: int = Form(...),
+    strides: int = Form(..., gt=0),
     reconstruction: Literal["sparse", "dense"] = Form(...),
     feature_extractor_algorithm: Literal["SIFT", "ORB", "AKAZE"] = Form("SIFT"),
 ):
-    """Upload a video to S3 and enqueue reconstruction.
+    """Queue video bytes for background S3 upload and reconstruction.
 
     Args:
         file (UploadFile): Incoming video file from the multipart request.
@@ -116,25 +115,26 @@ async def video_upload(
         dict[str, str]: Confirmation payload with ``message`` and ``job_id``.
 
     Raises:
-        ValueError: If the S3 bucket is not configured.
-        botocore.exceptions.BotoCoreError: If AWS configuration is invalid.
-        botocore.exceptions.ClientError: If S3 rejects the upload.
+        HTTPException: 503 when Redis cannot enqueue the video.
     """
     logger.info("reading video bytes from request")
     video_bytes = await file.read()
 
     job_id = str(uuid.uuid4())
-    logger.info("uploading video for job %s to S3", job_id)
-    start_time = time.monotonic()
-    await run_in_threadpool(put_object, f"{job_id}/video.mp4", video_bytes)
-    end_time = time.monotonic()
-    logger.info(f"upload took {end_time - start_time:.2f} seconds")
+    logger.info("queueing video upload and reconstruction for job %s", job_id)
+    try:
+        await run_in_threadpool(
+            enqueue_reconstruction,
+            job_id, strides, reconstruction, feature_extractor_algorithm,
+            video_bytes=video_bytes,
+        )
+    except RedisError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to queue video. Please try again later.",
+        ) from exc
 
-    enqueue_reconstruction(
-        job_id, strides, reconstruction, feature_extractor_algorithm,
-    )
-
-    return {"message": "Video uploaded successfully", "job_id": job_id}
+    return {"message": "Video upload and reconstruction queued", "job_id": job_id}
 
 
 @app.get("/reconstructions")

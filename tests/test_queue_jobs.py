@@ -43,6 +43,81 @@ def test_build_sparse_paths():
     assert output_path == "data/abc-123/frames"
 
 
+@pytest.mark.parametrize("mode,worker", [
+    ("sparse", process_sparse_job), ("dense", run_dense_reconstruction),
+])
+def test_queued_video_is_uploaded_before_reconstruction(
+    tmp_path, monkeypatch, mode, worker,
+):
+    """Carry bytes through enqueue and upload once before running COLMAP."""
+    monkeypatch.chdir(tmp_path)
+    queue = MagicMock()
+    video_bytes = b"video-bytes\x00\xff"
+    enqueue_reconstruction(
+        "job-upload", 5, mode, "ORB", queue, video_bytes=video_bytes,
+    )
+    queued_args = queue.enqueue.call_args.args
+    queued_kwargs = queue.enqueue.call_args.kwargs.copy()
+    assert queued_args == (worker, "job-upload", 5)
+    assert queued_kwargs.pop("job_timeout") == 3300
+    assert queued_kwargs["video_bytes"] == video_bytes
+    video = Path("data/job-upload/video.mp4")
+
+    with (
+        patch("app.queue.jobs.put_object") as upload,
+        patch("app.queue.jobs.get_object") as download,
+        patch("app.queue.jobs.subprocess.run") as run,
+        patch("app.queue.jobs.prepare_artifacts"),
+        patch("app.queue.jobs.publish_artifacts"),
+        patch("app.queue.jobs.cleanup_published_artifacts") as cleanup,
+    ):
+        def verify_video(*args, **kwargs):
+            """Require successful S3 upload and a local video before COLMAP."""
+            upload.assert_called_once_with("job-upload/video.mp4", video_bytes)
+            assert video.read_bytes() == video_bytes
+
+        run.side_effect = verify_video
+        result = queued_args[0](*queued_args[1:], **queued_kwargs)
+
+    assert result["reconstruction"] == mode
+    assert run.call_count == (2 if mode == "dense" else 1)
+    download.assert_not_called()
+    cleanup.assert_called_once()
+
+
+@pytest.mark.parametrize("worker", [process_sparse_job, run_dense_reconstruction])
+def test_video_upload_failure_stops_worker(tmp_path, monkeypatch, worker):
+    """Fail the job before COLMAP or publication when S3 rejects the video."""
+    monkeypatch.chdir(tmp_path)
+    with (
+        patch("app.queue.jobs.put_object", side_effect=RuntimeError("S3 down")),
+        patch("app.queue.jobs.get_object") as download,
+        patch("app.queue.jobs.subprocess.run") as run,
+        patch("app.queue.jobs.prepare_artifacts") as prepare,
+        patch("app.queue.jobs.publish_artifacts") as publish,
+        patch("app.queue.jobs.cleanup_published_artifacts") as cleanup,
+    ):
+        with pytest.raises(RuntimeError, match="S3 down"):
+            worker("job-upload", 5, video_bytes=b"video-bytes")
+    for mock in (download, run, prepare, publish, cleanup):
+        mock.assert_not_called()
+
+
+def test_video_bytes_cannot_be_combined_with_sparse_reuse():
+    """Reject new video data when processing retained sparse results."""
+    queue = MagicMock()
+    with pytest.raises(ValueError, match="cannot be combined"):
+        enqueue_reconstruction(
+            "job", None, "dense", "SIFT", queue,
+            from_sparse=True, video_bytes=b"video-bytes",
+        )
+    queue.enqueue.assert_not_called()
+    with pytest.raises(ValueError, match="cannot be combined"):
+        run_dense_reconstruction(
+            "job", None, from_sparse=True, video_bytes=b"video-bytes",
+        )
+
+
 def test_run_sparse_reconstruction_missing_video(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     job_id = "missing-job"

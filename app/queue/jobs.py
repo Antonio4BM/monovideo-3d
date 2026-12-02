@@ -15,7 +15,7 @@ from app.pipeline.tools import validate_sparse_inputs
 from app.queue.artifacts import cleanup_published_artifacts, prepare_artifacts
 from app.queue.connection import get_queue
 from app.queue.publish import publish_artifacts
-from app.s3 import get_object
+from app.s3 import get_object, put_object
 from app.settings import get_settings
 
 logging.basicConfig(level=logging.INFO)
@@ -45,27 +45,37 @@ def run_sparse_reconstruction(
     job_id: str,
     strides: int,
     feature_extractor_algorithm: str = "SIFT",
+    *,
+    video_bytes: bytes | None = None,
 ) -> dict[str, str]:
-    """Download the S3 video, then run ``colmap-sparse`` reconstruction.
+    """Store an incoming video or download it, then run ``colmap-sparse``.
 
     Args:
         job_id (str): UUID of the upload directory under ``data/``.
         strides (int): Frame skip interval when extracting frames.
         feature_extractor_algorithm (str): SIFT, ORB, or AKAZE; defaults to SIFT.
+        video_bytes (bytes | None): Video to upload to S3 and save locally;
+            download the existing S3 video when omitted.
 
     Returns:
         dict[str, str]: Job id and paths used for video and frames output.
 
     Raises:
         ValueError: If the feature algorithm is unsupported.
-        botocore.exceptions.ClientError: If the S3 download fails.
+        botocore.exceptions.ClientError: If the S3 upload or download fails.
+        OSError: If the local video cannot be written.
         FileNotFoundError: If the video file does not exist.
         subprocess.CalledProcessError: If the reconstruction CLI exits non-zero.
     """
     if feature_extractor_algorithm not in VALID_FEATURE_ALGORITHMS:
         raise ValueError(f"Unsupported feature algorithm: {feature_extractor_algorithm}")
     video_path, output_path = build_sparse_paths(job_id)
-    get_object(f"{job_id}/video.mp4", Path(video_path))
+    if video_bytes is None:
+        get_object(f"{job_id}/video.mp4", Path(video_path))
+    else:
+        put_object(f"{job_id}/video.mp4", video_bytes)
+        Path(video_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(video_path).write_bytes(video_bytes)
     if not Path(video_path).is_file():
         raise FileNotFoundError(f"Video not found: {video_path}")
 
@@ -98,6 +108,8 @@ def process_sparse_job(
     job_id: str,
     strides: int,
     feature_extractor_algorithm: str = "SIFT",
+    *,
+    video_bytes: bytes | None = None,
 ) -> dict[str, str]:
     """Run sparse reconstruction and retain local files on failure.
 
@@ -105,6 +117,7 @@ def process_sparse_job(
         job_id (str): UUID of the upload directory under ``data/``.
         strides (int): Frame skip interval when extracting frames.
         feature_extractor_algorithm (str): SIFT, ORB, or AKAZE; defaults to SIFT.
+        video_bytes (bytes | None): Optional video to upload before processing.
 
     Returns:
         dict[str, str]: Job metadata including the removed video's original
@@ -112,7 +125,7 @@ def process_sparse_job(
 
     Raises:
         ValueError: If the feature algorithm is unsupported.
-        botocore.exceptions.ClientError: If the S3 download fails.
+        botocore.exceptions.ClientError: If the S3 upload or download fails.
         FileNotFoundError: If the downloaded video file does not exist.
         subprocess.CalledProcessError: If the reconstruction CLI exits non-zero.
         OSError: If the local video cannot be written or removed.
@@ -121,6 +134,7 @@ def process_sparse_job(
     started = time.monotonic()
     result = run_sparse_reconstruction(
         job_id, strides, feature_extractor_algorithm,
+        video_bytes=video_bytes,
     )
     duration = time.monotonic() - started
     completed_at = datetime.now(timezone.utc).isoformat()
@@ -138,6 +152,8 @@ def run_dense_reconstruction(
     strides: int | None,
     feature_extractor_algorithm: str = "SIFT",
     from_sparse: bool = False,
+    *,
+    video_bytes: bytes | None = None,
 ) -> dict[str, str]:
     """Run dense reconstruction, optionally reusing retained sparse inputs.
 
@@ -146,6 +162,8 @@ def run_dense_reconstruction(
         strides (int | None): Frame interval; unused for sparse reuse.
         feature_extractor_algorithm (str): SIFT, ORB, or AKAZE; default SIFT.
         from_sparse (bool): Reuse a completed local sparse reconstruction.
+        video_bytes (bytes | None): Optional video for full reconstruction;
+            cannot be combined with sparse reuse.
 
     Returns:
         dict[str, str]: Job id, original video path, retained output paths,
@@ -153,7 +171,7 @@ def run_dense_reconstruction(
 
     Raises:
         ValueError: If the algorithm, strides, or sparse inputs are invalid.
-        botocore.exceptions.ClientError: If the S3 download fails.
+        botocore.exceptions.ClientError: If the S3 upload or download fails.
         FileNotFoundError: If the video, local job, or dense output is missing.
         subprocess.CalledProcessError: If a reconstruction CLI exits non-zero.
         OSError: If the local video cannot be written or removed.
@@ -162,6 +180,8 @@ def run_dense_reconstruction(
         raise ValueError(
             f"Unsupported feature algorithm: {feature_extractor_algorithm}"
         )
+    if from_sparse and video_bytes is not None:
+        raise ValueError("video_bytes cannot be combined with from_sparse")
     if not from_sparse and (strides is None or strides <= 0):
         raise ValueError(
             "Positive strides are required for full reconstruction"
@@ -180,6 +200,7 @@ def run_dense_reconstruction(
         sparse_result = run_sparse_reconstruction(
             job_id, strides,
             feature_extractor_algorithm=feature_extractor_algorithm,
+            video_bytes=video_bytes,
         )
         output_path = sparse_result["output_path"]
 
@@ -257,6 +278,7 @@ def enqueue_reconstruction(
     queue: Optional[Queue] = None,
     *,
     from_sparse: bool = False,
+    video_bytes: bytes | None = None,
 ) -> Job:
     """Enqueue a sparse or dense reconstruction job for an upload UUID.
 
@@ -267,6 +289,8 @@ def enqueue_reconstruction(
         reconstruction (str): Either ``sparse`` or ``dense``.
         queue (Queue | None): Optional RQ queue; created if omitted.
         from_sparse (bool): Reuse sparse inputs for a dense job only.
+        video_bytes (bytes | None): Optional video serialized into Redis for
+            the worker to upload; cannot be combined with sparse reuse.
 
     Returns:
         Job: Existing queued/running job for this reconstruction and mode, or
@@ -288,6 +312,8 @@ def enqueue_reconstruction(
         raise ValueError(
             "from_sparse is only supported for dense reconstruction"
         )
+    if from_sparse and video_bytes is not None:
+        raise ValueError("video_bytes cannot be combined with from_sparse")
     if not from_sparse and (strides is None or strides <= 0):
         raise ValueError(
             "Positive strides are required for full reconstruction"
@@ -303,6 +329,8 @@ def enqueue_reconstruction(
         {"from_sparse": from_sparse}
         if reconstruction == RECONSTRUCTION_DENSE else {}
     )
+    if video_bytes is not None:
+        worker_kwargs["video_bytes"] = video_bytes
     worker_name = f"{worker.__module__}.{worker.__name__}"
     lock_name = f"{target_queue.name}:enqueue:{reconstruction}:{job_id}"
     with target_queue.connection.lock(
