@@ -18,7 +18,7 @@ def patch_match_stereo(images_path):
             "patch_match_stereo",
             "--workspace_path", dense_path,
             "--workspace_format", "COLMAP",
-            "--PatchMatchStereo.gpu_index", "0",
+            "--PatchMatchStereo.gpu_index", "0,0",
         ], check=True)
     except subprocess.CalledProcessError as e:
         logger.error(f"Failed to run patch match stereo: {e}")
