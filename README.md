@@ -106,11 +106,14 @@ directory is mounted or copied. `.env` is excluded from Git and Docker builds.
 docker compose up --build
 ```
 
-Open [http://localhost:8000](http://localhost:8000). The upload endpoint stores the
-video only at `s3://<S3_BUCKET>/<job_id>/video.mp4`, enqueues reconstruction after
-the upload succeeds, and returns its job ID. The worker downloads the video to
-`data/<job_id>/video.mp4` before frame extraction. New sparse and full dense
-reconstructions use this download step. Dense processing started with Make dense
+Open [http://localhost:8000](http://localhost:8000). The upload endpoint enqueues
+the video bytes in Redis and returns its job ID without waiting for S3. The
+worker uploads the video to `s3://<S3_BUCKET>/<job_id>/video.mp4` and writes the
+same bytes to `data/<job_id>/video.mp4` before frame extraction. S3 upload
+failures fail the RQ job. Requests still wait for the incoming upload and Redis
+enqueue; video payloads increase Redis memory and job storage requirements.
+Jobs enqueued without video bytes download the existing S3 video.
+Dense processing started with Make dense
 reuses local sparse results and does not download the video again.
 After publication succeeds, the worker removes the local `video.mp4`, the
 original `colmap/database.db`, ORB or AKAZE `.npz` files, and the entire local
@@ -167,8 +170,8 @@ Grant the worker `s3:GetObject` and `s3:PutObject` on
 `dynamodb:PutItem` on
 `arn:aws:dynamodb:<region>:<account-id>:table/<table-name>`. Scope both
 resources to the bucket and table managed by `infra/`. The bucket must have
-versioning enabled so S3 returns object version IDs. The API's S3 upload
-permission is separate from the worker permissions.
+versioning enabled so S3 returns object version IDs. Video uploads now use the
+worker's S3 permissions; the upload endpoint does not write to S3.
 The API also needs `DYNAMODB_TABLE_NAME` and `dynamodb:Scan` on the same table
 ARN to read published job metadata. The Compose API service receives the table
 name from `.env`. A missing table configuration or failed DynamoDB read returns

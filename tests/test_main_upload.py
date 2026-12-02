@@ -1,10 +1,12 @@
 """Tests for the video upload endpoint queue integration."""
 
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from fastapi.concurrency import run_in_threadpool
+from redis.exceptions import ConnectionError
 
 from app.main import app
 
@@ -13,21 +15,15 @@ client = TestClient(app)
 
 
 @pytest.fixture
-def put_object_mock(monkeypatch):
-    """Mock the S3 upload so endpoint tests do not need AWS credentials."""
-    mock = MagicMock()
-    monkeypatch.setattr("app.main.put_object", mock)
-
-    async def run_inline(function, *args):
-        """Run the mocked blocking call inline for deterministic endpoint tests."""
-        return function(*args)
-
-    monkeypatch.setattr("app.main.run_in_threadpool", run_inline)
+def threadpool_mock(monkeypatch):
+    """Track enqueue offloading while using the real thread pool."""
+    mock = AsyncMock(wraps=run_in_threadpool)
+    monkeypatch.setattr("app.main.run_in_threadpool", mock)
     return mock
 
 
-def test_video_upload_enqueues_sparse_job(tmp_path, monkeypatch, put_object_mock):
-    """Upload the video to S3 and enqueue sparse reconstruction with SIFT."""
+def test_video_upload_enqueues_sparse_job(tmp_path, monkeypatch, threadpool_mock):
+    """Pass video bytes to the queue in a thread with the default algorithm."""
     monkeypatch.chdir(tmp_path)
     Path("data").mkdir()
     Path("static").mkdir()
@@ -43,21 +39,23 @@ def test_video_upload_enqueues_sparse_job(tmp_path, monkeypatch, put_object_mock
 
     assert response.status_code == 200
     payload = response.json()
-    assert payload["message"] == "Video uploaded successfully"
+    assert payload["message"] == "Video upload and reconstruction queued"
     assert "job_id" in payload
 
     job_id = payload["job_id"]
-    put_object_mock.assert_called_once_with(
-        f"{job_id}/video.mp4", b"video-bytes",
+    threadpool_mock.assert_awaited_once_with(
+        enqueue, job_id, 10, "sparse", "SIFT", video_bytes=b"video-bytes",
     )
-    enqueue.assert_called_once_with(job_id, 10, "sparse", "SIFT")
+    enqueue.assert_called_once_with(
+        job_id, 10, "sparse", "SIFT", video_bytes=b"video-bytes",
+    )
 
 
 @pytest.mark.parametrize("algorithm", ["SIFT", "ORB", "AKAZE"])
 def test_video_upload_enqueues_dense_job(
-    tmp_path, monkeypatch, algorithm, put_object_mock,
+    tmp_path, monkeypatch, algorithm, threadpool_mock,
 ):
-    """Upload to S3 and enqueue dense reconstruction with the selected algorithm."""
+    """Queue video bytes for dense reconstruction with the chosen algorithm."""
     monkeypatch.chdir(tmp_path)
     Path("data").mkdir()
     Path("static").mkdir()
@@ -76,12 +74,38 @@ def test_video_upload_enqueues_dense_job(
 
     assert response.status_code == 200
     job_id = response.json()["job_id"]
-    put_object_mock.assert_called_once_with(
-        f"{job_id}/video.mp4", b"video-bytes",
-    )
     enqueue.assert_called_once_with(
-        job_id, 5, "dense", algorithm,
+        job_id, 5, "dense", algorithm, video_bytes=b"video-bytes",
     )
+
+
+def test_video_upload_reports_queue_failure():
+    """Return a retryable error when Redis cannot accept the video."""
+    with patch(
+        "app.main.enqueue_reconstruction", side_effect=ConnectionError("down"),
+    ):
+        response = client.post(
+            "/video-upload",
+            files={"file": ("clip.mp4", b"video-bytes", "video/mp4")},
+            data={"strides": "5", "reconstruction": "sparse"},
+        )
+    assert response.status_code == 503
+    assert response.json()["detail"] == (
+        "Unable to queue video. Please try again later."
+    )
+
+
+@pytest.mark.parametrize("strides", ["0", "-1"])
+def test_video_upload_rejects_invalid_strides(strides):
+    """Reject invalid frame intervals before transferring bytes to Redis."""
+    with patch("app.main.enqueue_reconstruction") as enqueue:
+        response = client.post(
+            "/video-upload",
+            files={"file": ("clip.mp4", b"video-bytes", "video/mp4")},
+            data={"strides": strides, "reconstruction": "sparse"},
+        )
+    assert response.status_code == 422
+    enqueue.assert_not_called()
 
 
 def test_video_upload_rejects_invalid_reconstruction(tmp_path, monkeypatch):

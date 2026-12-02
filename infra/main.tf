@@ -104,12 +104,10 @@ resource "aws_s3_bucket_lifecycle_configuration" "monovideo" {
     }
 
     rule {
-        id     = "expire-uploads"
+        id     = "expire-job-files"
         status = "Enabled"
 
-        filter {
-            prefix = "uploads/"
-        }
+        filter {}
 
         expiration {
             days = 15
